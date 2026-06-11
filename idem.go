@@ -54,7 +54,16 @@ type Middleware struct {
 	cacheable func(int) bool
 
 	mu    sync.Mutex
-	locks map[string]*sync.Mutex
+	locks map[string]*lockEntry
+}
+
+// lockEntry is a reference-counted per-key mutex. refs counts the number of
+// goroutines that have acquired (or are waiting on) the entry; when it returns
+// to zero the entry is evicted so the locks map stays bounded by the number of
+// in-flight keys rather than growing forever.
+type lockEntry struct {
+	mu   sync.Mutex
+	refs int
 }
 
 // New builds a Middleware backed by store.
@@ -64,7 +73,7 @@ func New(store Store, opts ...Option) *Middleware {
 		header:    "Idempotency-Key",
 		ttl:       24 * time.Hour,
 		cacheable: func(s int) bool { return s < 500 },
-		locks:     map[string]*sync.Mutex{},
+		locks:     map[string]*lockEntry{},
 	}
 	for _, o := range opts {
 		o(m)
@@ -72,17 +81,41 @@ func New(store Store, opts ...Option) *Middleware {
 	return m
 }
 
-// keyLock returns a per-key mutex so concurrent requests with the same key are
-// serialized: the first executes, the rest read the cached result.
-func (m *Middleware) keyLock(key string) *sync.Mutex {
+// lockKey acquires the per-key mutex so concurrent requests with the same key
+// are serialized: the first executes, the rest read the cached result. It bumps
+// the entry's reference count under m.mu, then blocks on the entry's mutex. The
+// returned function MUST be called to release the lock; it decrements the
+// reference count and evicts the entry when the last holder leaves, keeping the
+// locks map bounded.
+func (m *Middleware) lockKey(key string) (unlock func()) {
+	m.mu.Lock()
+	e, ok := m.locks[key]
+	if !ok {
+		e = &lockEntry{}
+		m.locks[key] = e
+	}
+	e.refs++
+	m.mu.Unlock()
+
+	e.mu.Lock()
+
+	return func() {
+		e.mu.Unlock()
+		m.mu.Lock()
+		e.refs--
+		if e.refs == 0 {
+			delete(m.locks, key)
+		}
+		m.mu.Unlock()
+	}
+}
+
+// lockCount reports the number of live per-key lock entries. Used by tests to
+// assert the map stays bounded (returns to ~0 after work drains).
+func (m *Middleware) lockCount() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	l, ok := m.locks[key]
-	if !ok {
-		l = &sync.Mutex{}
-		m.locks[key] = l
-	}
-	return l
+	return len(m.locks)
 }
 
 // Handler returns next wrapped with idempotency handling. Requests without a
@@ -95,9 +128,8 @@ func (m *Middleware) Handler(next http.Handler) http.Handler {
 			return
 		}
 
-		lock := m.keyLock(key)
-		lock.Lock()
-		defer lock.Unlock()
+		unlock := m.lockKey(key)
+		defer unlock()
 
 		if rec, ok := m.store.Get(key); ok {
 			writeRecord(w, rec)
