@@ -9,6 +9,9 @@ package idem
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"io"
 	"net/http"
 	"sync"
 	"time"
@@ -19,6 +22,11 @@ type Record struct {
 	Status int
 	Header http.Header
 	Body   []byte
+	// Fingerprint is a hash of the originating request (method+path+body). It
+	// lets a Store detect when the same idempotency key is reused with a
+	// different payload, which the middleware rejects with 422. Empty when
+	// fingerprinting is not in use.
+	Fingerprint string
 }
 
 // Store persists idempotency records. Implementations must be safe for
@@ -118,6 +126,31 @@ func (m *Middleware) lockCount() int {
 	return len(m.locks)
 }
 
+// fingerprint reads and buffers r.Body, replaces it with a fresh reader so the
+// wrapped handler still sees the full body, and returns a sha256 hex digest of
+// method + path + body. The digest lets the middleware detect an idempotency
+// key reused with a different request payload.
+func (m *Middleware) fingerprint(r *http.Request) (string, error) {
+	var body []byte
+	if r.Body != nil {
+		b, err := io.ReadAll(r.Body)
+		_ = r.Body.Close()
+		if err != nil {
+			return "", err
+		}
+		body = b
+		r.Body = io.NopCloser(bytes.NewReader(body))
+	}
+
+	h := sha256.New()
+	io.WriteString(h, r.Method)
+	h.Write([]byte{0})
+	io.WriteString(h, r.URL.Path)
+	h.Write([]byte{0})
+	h.Write(body)
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
 // Handler returns next wrapped with idempotency handling. Requests without a
 // key, and safe methods (GET/HEAD/OPTIONS), pass straight through.
 func (m *Middleware) Handler(next http.Handler) http.Handler {
@@ -128,10 +161,24 @@ func (m *Middleware) Handler(next http.Handler) http.Handler {
 			return
 		}
 
+		// Buffer the body up front so we can both fingerprint it and hand a
+		// fresh, re-readable copy to the wrapped handler.
+		fp, err := m.fingerprint(r)
+		if err != nil {
+			http.Error(w, "idem: failed to read request body", http.StatusBadRequest)
+			return
+		}
+
 		unlock := m.lockKey(key)
 		defer unlock()
 
 		if rec, ok := m.store.Get(key); ok {
+			// Same key reused with a different payload: reject without running
+			// the handler, per the idempotency spec.
+			if rec.Fingerprint != "" && fp != "" && rec.Fingerprint != fp {
+				http.Error(w, "idem: idempotency key reused with a different request payload", http.StatusUnprocessableEntity)
+				return
+			}
 			writeRecord(w, rec)
 			return
 		}
@@ -139,6 +186,7 @@ func (m *Middleware) Handler(next http.Handler) http.Handler {
 		rc := &recorder{header: http.Header{}}
 		next.ServeHTTP(rc, r)
 		rec := rc.record()
+		rec.Fingerprint = fp
 
 		if m.cacheable(rec.Status) {
 			m.store.Set(key, rec, m.ttl)
