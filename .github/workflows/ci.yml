@@ -30,3 +30,32 @@ jobs:
         run: go vet ./...
       - name: go test -race
         run: go test -race ./...
+
+      # ---- nested sub-modules (own go.mod) ----
+      - name: redisstore gofmt
+        run: |
+          cd redisstore
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "These files are not gofmt-ed:"
+            echo "$unformatted"
+            exit 1
+          fi
+      - name: redisstore vet
+        run: cd redisstore && go vet ./...
+      - name: redisstore test -race
+        run: cd redisstore && go test -race ./...
+
+      - name: grpcidem gofmt
+        run: |
+          cd grpcidem
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "These files are not gofmt-ed:"
+            echo "$unformatted"
+            exit 1
+          fi
+      - name: grpcidem vet
+        run: cd grpcidem && go vet ./...
+      - name: grpcidem test -race
+        run: cd grpcidem && go test -race ./...
