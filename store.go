@@ -10,7 +10,9 @@ import (
 type MemoryStore struct {
 	mu      sync.Mutex
 	entries map[string]entry
-	now     func() time.Time
+	// reservations backs the reserve→complete protocol (see reserve.go).
+	reservations map[string]reserveState
+	now          func() time.Time
 }
 
 type entry struct {
@@ -20,7 +22,11 @@ type entry struct {
 
 // NewMemoryStore returns an empty MemoryStore.
 func NewMemoryStore() *MemoryStore {
-	return &MemoryStore{entries: map[string]entry{}, now: time.Now}
+	return &MemoryStore{
+		entries:      map[string]entry{},
+		reservations: map[string]reserveState{},
+		now:          time.Now,
+	}
 }
 
 // Get implements Store.
